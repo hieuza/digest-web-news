@@ -37,6 +37,7 @@ filename="${timestamp}-hackernews.txt"
 html_filename="${timestamp}-hackernews.html"
 output_file="$HOME/data/${filename}"
 output_html="$HOME/data/${html_filename}"
+tmp_log="/tmp/${timestamp}-hackernews.txt"
 tmp_file="/tmp/${timestamp}-email.txt"
 db_path="${SQLITE_DB_PATH:-$HOME/data/hackernews.db}"
 to_email="${1:-${TO_EMAIL:-webnews-101@googlegroups.com}}"
@@ -44,7 +45,7 @@ from_email="${FROM_EMAIL:-Hacker News Digest <tdh.net@gmail.com>}"
 email_date="$(date "+%a, %b %-d, %Y")"
 subject="Hacker News Digest — ${email_date}"
 
-trap 'rm -f "${tmp_file}"' EXIT
+trap 'rm -f "${tmp_file}" "${tmp_log}"' EXIT
 
 echo '---------------------------'
 echo "Working dir: ${DIR}"
@@ -76,7 +77,13 @@ node dist/hackernews_main.js \
   --story_type=best \
   --db_path="${db_path}" \
   --html_output_path="${output_html}" \
-  | tee "${output_file}"
+  | tee "${tmp_log}"
+
+if [ ! -s "${tmp_log}" ]; then
+  echo "ERROR: Text digest output is empty. Not publishing '${output_file}'." >&2
+  exit 1
+fi
+mv -f "${tmp_log}" "${output_file}"
 
 if [ ! -s "${output_html}" ]; then
   echo "ERROR: HTML output file '${output_html}' is empty or missing. Skipping email." >&2

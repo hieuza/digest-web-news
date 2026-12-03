@@ -6,6 +6,9 @@ const GENAI_MODEL = 'gemini-4-neon';
 const GENAI_THINKING_LEVEL = 'MEDIUM';
 const MAX_INPUT_TOKENS = 16000;
 const MAX_OUTPUT_TOKENS = 32768;
+const DEFAULT_GOOGLE_TIMEOUT_MS = 45_000;
+const DEFAULT_OPENROUTER_TIMEOUT_MS = 120_000;
+const DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 2;
 
 const SYSTEM_INSTRUCTION = `You are an expert technical digest editor.
 Your task is to synthesize the core substance of articles into direct, informative executive digests.
@@ -17,20 +20,54 @@ Rules for style and tone:
 `;
 
 export interface GenerativeModelLike {
-  generateContent(prompt: string): Promise<{ response: { text: () => string } }>;
-  generateContentStream?(prompt: string): Promise<{
+  generateContent(prompt: string, requestOptions?: { timeout?: number }): Promise<{ response: { text: () => string } }>;
+  generateContentStream?(prompt: string, requestOptions?: { timeout?: number }): Promise<{
     stream: AsyncIterable<any>;
     response: Promise<{ text: () => string }>;
   }>;
+}
+
+function resolvePositiveMs(envVal: string | undefined, fallback: number): number {
+  const n = Number(envVal);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err: any = new Error(`${label} timed out after ${timeoutMs}ms`);
+          err.code = 'ETIMEDOUT';
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 // For a given page content, summarise it and classify the topics.
 export class Digestor {
   private static customModel: GenerativeModelLike | null = null;
   private static defaultModel: any = null;
+  private static googleCircuitOpen: boolean = false;
+  private static consecutiveGoogleFailures: number = 0;
 
   static setModel(model: GenerativeModelLike | null) {
     this.customModel = model;
+  }
+
+  static resetCircuit() {
+    this.googleCircuitOpen = false;
+    this.consecutiveGoogleFailures = 0;
+  }
+
+  static isCircuitOpen(): boolean {
+    return this.googleCircuitOpen;
   }
 
   static normalizeGoogleModel(modelName: string): string {
@@ -105,6 +142,10 @@ export class Digestor {
     const openrouterKey = process.env.OPENROUTER_API_KEY;
     if (!openrouterKey) return null;
 
+    const openrouterTimeoutMs = resolvePositiveMs(
+      process.env.OPENROUTER_REQUEST_TIMEOUT_MS,
+      DEFAULT_OPENROUTER_TIMEOUT_MS
+    );
     const payload = this.buildOpenRouterPayload(prompt, systemInstruction, modelName);
     try {
       const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
@@ -116,6 +157,7 @@ export class Digestor {
           'X-Title': 'Digest Web News',
         },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(openrouterTimeoutMs),
       });
       if (!response.ok) {
         const errText = await response.text();
@@ -162,38 +204,71 @@ Content:
 ${page.content}
 `;
 
+    if (this.googleCircuitOpen && process.env.OPENROUTER_API_KEY) {
+      return await this.callOpenRouter(prompt, SYSTEM_INSTRUCTION, model_name);
+    }
+
     const model = this.getModel();
     if (!model) {
+      if (process.env.OPENROUTER_API_KEY) {
+        return await this.callOpenRouter(prompt, SYSTEM_INSTRUCTION, model_name);
+      }
       console.warn('No generative model. No processing.');
       return null;
     }
 
+    const googleTimeoutMs = resolvePositiveMs(
+      process.env.GOOGLE_REQUEST_TIMEOUT_MS,
+      DEFAULT_GOOGLE_TIMEOUT_MS
+    );
+
     try {
-      if (typeof model.generateContentStream === 'function') {
-        const streamRes = await model.generateContentStream(prompt);
-        for await (const _chunk of streamRes.stream) {
-          // Drain stream so headers arrive immediately during thinking.
+      const callGoogle = async (): Promise<string> => {
+        if (typeof model.generateContentStream === 'function') {
+          const streamRes = await model.generateContentStream(prompt, { timeout: googleTimeoutMs });
+          for await (const _chunk of streamRes.stream) {
+            // Drain stream so headers arrive immediately during thinking.
+          }
+          const response = await streamRes.response;
+          return response.text();
         }
-        const response = await streamRes.response;
-        return response.text();
-      }
-      const result = await model.generateContent(prompt);
-      return result.response.text();
+        const result = await model.generateContent(prompt, { timeout: googleTimeoutMs });
+        return result.response.text();
+      };
+
+      const text = await withTimeout(callGoogle(), googleTimeoutMs, 'Direct Google Gemini request');
+      this.consecutiveGoogleFailures = 0;
+      return text;
     } catch (err: any) {
       const status = err?.status || err?.statusCode;
       const msg = String(err?.message || err).toLowerCase();
-      const isFallbackEligible =
+      const isQuotaError =
         status === 402 ||
         status === 429 ||
-        status === 408 ||
-        (typeof status === 'number' && status >= 500) ||
         msg.includes('402') ||
         msg.includes('depleted') ||
-        msg.includes('resource_exhausted') ||
+        msg.includes('resource_exhausted');
+      const isFallbackEligible =
+        isQuotaError ||
+        status === 408 ||
+        (typeof status === 'number' && status >= 500) ||
+        err?.code === 'ETIMEDOUT' ||
         msg.includes('fetch failed') ||
-        msg.includes('timeout');
+        msg.includes('timeout') ||
+        msg.includes('timed out') ||
+        msg.includes('abort');
       if (isFallbackEligible && process.env.OPENROUTER_API_KEY) {
-        console.warn(`[Digestor] Google API error (${err.message}). Falling back to OpenRouter for this request...`);
+        this.consecutiveGoogleFailures += 1;
+        if (isQuotaError || this.consecutiveGoogleFailures >= DEFAULT_CIRCUIT_FAILURE_THRESHOLD) {
+          if (!this.googleCircuitOpen) {
+            this.googleCircuitOpen = true;
+            console.warn(
+              `[Digestor] Google API circuit tripped after ${this.consecutiveGoogleFailures} consecutive failure(s) (${err.message}). Routing remaining requests directly to OpenRouter.`
+            );
+          }
+        } else {
+          console.warn(`[Digestor] Google API error (${err.message}). Falling back to OpenRouter for this request...`);
+        }
         return await this.callOpenRouter(prompt, SYSTEM_INSTRUCTION, model_name);
       }
       throw err;

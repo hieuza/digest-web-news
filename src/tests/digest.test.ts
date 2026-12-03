@@ -5,10 +5,15 @@ import { WebPageContent } from '../page_content';
 
 describe('digest.ts: Digestor', () => {
   const originalApiKey = process.env.GOOGLE_API_KEY;
+  const originalOpenRouterKey = process.env.OPENROUTER_API_KEY;
+  const originalTimeoutMs = process.env.GOOGLE_REQUEST_TIMEOUT_MS;
 
   beforeEach(() => {
     delete process.env.GOOGLE_API_KEY;
+    delete process.env.OPENROUTER_API_KEY;
+    delete process.env.GOOGLE_REQUEST_TIMEOUT_MS;
     Digestor.setModel(null);
+    Digestor.resetCircuit();
   });
 
   afterEach(() => {
@@ -17,7 +22,18 @@ describe('digest.ts: Digestor', () => {
     } else {
       delete process.env.GOOGLE_API_KEY;
     }
+    if (originalOpenRouterKey !== undefined) {
+      process.env.OPENROUTER_API_KEY = originalOpenRouterKey;
+    } else {
+      delete process.env.OPENROUTER_API_KEY;
+    }
+    if (originalTimeoutMs !== undefined) {
+      process.env.GOOGLE_REQUEST_TIMEOUT_MS = originalTimeoutMs;
+    } else {
+      delete process.env.GOOGLE_REQUEST_TIMEOUT_MS;
+    }
     Digestor.setModel(null);
+    Digestor.resetCircuit();
   });
 
   test('processPage returns null when no generative model is configured', async () => {
@@ -123,5 +139,57 @@ describe('digest.ts: Digestor', () => {
     // Non-Gemini-4 model omits reasoning
     const legacy = Digestor.buildOpenRouterPayload('Summarize', 'Be direct.', 'gemini-2.5-flash');
     assert.equal(legacy.reasoning, undefined);
+  });
+
+  test('processPage times out hung Google request and trips circuit after 2 consecutive failures', async () => {
+    process.env.OPENROUTER_API_KEY = 'fake-or-key';
+    process.env.GOOGLE_REQUEST_TIMEOUT_MS = '40';
+
+    let googleCalls = 0;
+    let openRouterCalls = 0;
+    const mockModel: GenerativeModelLike = {
+      generateContent: async () => {
+        googleCalls++;
+        return await new Promise(() => {
+          // Intentionally hung promise to verify timeout guard
+        });
+      },
+    };
+    Digestor.setModel(mockModel);
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      openRouterCalls++;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{ message: { content: '{"summary":"OR fallback","tags":["ai"],"about_ai":true,"full_content":true}' } }],
+        }),
+      } as any;
+    }) as any;
+
+    try {
+      const page = new WebPageContent('Hung API Test', 'Short content.', {});
+      const r1 = await Digestor.processPage(page);
+      assert.ok(r1?.includes('OR fallback'));
+      assert.equal(googleCalls, 1);
+      assert.equal(openRouterCalls, 1);
+      assert.equal(Digestor.isCircuitOpen(), false);
+
+      const r2 = await Digestor.processPage(page);
+      assert.ok(r2?.includes('OR fallback'));
+      assert.equal(googleCalls, 2);
+      assert.equal(openRouterCalls, 2);
+      assert.equal(Digestor.isCircuitOpen(), true);
+
+      // 3rd call skips Direct Google completely
+      const r3 = await Digestor.processPage(page);
+      assert.ok(r3?.includes('OR fallback'));
+      assert.equal(googleCalls, 2);
+      assert.equal(openRouterCalls, 3);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });
