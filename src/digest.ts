@@ -226,6 +226,8 @@ ${page.content}
       const callGoogle = async (): Promise<string> => {
         if (typeof model.generateContentStream === 'function') {
           const streamRes = await model.generateContentStream(prompt, { timeout: googleTimeoutMs });
+          // Prevent unhandledRejection when the tee'd response promise rejects after a stream read error or timeout.
+          streamRes.response?.catch?.(() => {});
           for await (const _chunk of streamRes.stream) {
             // Drain stream so headers arrive immediately during thinking.
           }
@@ -256,7 +258,13 @@ ${page.content}
         msg.includes('fetch failed') ||
         msg.includes('timeout') ||
         msg.includes('timed out') ||
-        msg.includes('abort');
+        msg.includes('abort') ||
+        msg.includes('error reading from the stream') ||
+        msg.includes('failed to parse stream') ||
+        msg.includes('econnreset') ||
+        msg.includes('socket') ||
+        msg.includes('premature close') ||
+        msg.includes('unexpected end');
       if (isFallbackEligible && process.env.OPENROUTER_API_KEY) {
         this.consecutiveGoogleFailures += 1;
         if (isQuotaError || this.consecutiveGoogleFailures >= DEFAULT_CIRCUIT_FAILURE_THRESHOLD) {

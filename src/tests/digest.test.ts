@@ -192,4 +192,64 @@ describe('digest.ts: Digestor', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  test('processPage handles mid-stream Google errors without unhandledRejection and falls back to OpenRouter', async () => {
+    process.env.OPENROUTER_API_KEY = 'fake-or-key';
+
+    const unhandled: any[] = [];
+    const onUnhandled = (reason: any) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+
+    const mockModel: GenerativeModelLike = {
+      generateContent: async () => {
+        throw new Error('should use generateContentStream');
+      },
+      generateContentStream: async () => {
+        const streamErr = new Error('[GoogleGenerativeAI Error]: Error reading from the stream');
+        return {
+          stream: {
+            async *[Symbol.asyncIterator]() {
+              throw streamErr;
+            },
+          },
+          response: Promise.reject(streamErr),
+        };
+      },
+    };
+    Digestor.setModel(mockModel);
+
+    let openRouterCalls = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      openRouterCalls++;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{ message: { content: '{"summary":"Recovered via OR","tags":["security"],"about_ai":false,"full_content":true}' } }],
+        }),
+      } as any;
+    }) as any;
+
+    try {
+      const page = new WebPageContent('Stream Error Test', 'Short content.', {});
+      const result = await Digestor.processPage(page);
+      await new Promise((r) => setImmediate(r));
+      assert.ok(result?.includes('Recovered via OR'));
+      assert.equal(openRouterCalls, 1);
+      assert.equal(unhandled.length, 0);
+
+      // Without OpenRouter, error rethrows cleanly without unhandledRejection
+      delete process.env.OPENROUTER_API_KEY;
+      await assert.rejects(
+        () => Digestor.processPage(page),
+        /Error reading from the stream/
+      );
+      await new Promise((r) => setImmediate(r));
+      assert.equal(unhandled.length, 0);
+    } finally {
+      globalThis.fetch = origFetch;
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });
