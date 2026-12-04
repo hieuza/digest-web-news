@@ -84,6 +84,11 @@ export class SqliteDatabase {
   private insertTagStmt: Database.Statement;
   private getTagStmt: Database.Statement;
   private insertStoryTagStmt: Database.Statement;
+  private startDigestRunStmt: Database.Statement;
+  private completeDigestRunStmt: Database.Statement;
+  private failDigestRunStmt: Database.Statement;
+  private getLatestCompletedRunByDateStmt: Database.Statement;
+  private getLatestCompletedRunStmt: Database.Statement;
 
   constructor(dbPath: string = getDatabasePath()) {
     const dir = path.dirname(dbPath);
@@ -127,6 +132,39 @@ export class SqliteDatabase {
     this.insertStoryTagStmt = this.db.prepare(
       'INSERT OR IGNORE INTO story_tags (story_id, tag_id, source, confidence) VALUES (?, ?, ?, ?)'
     );
+    this.startDigestRunStmt = this.db.prepare(
+      "INSERT INTO digest_runs (digest_date, status) VALUES (?, 'running')"
+    );
+    this.completeDigestRunStmt = this.db.prepare(`
+      UPDATE digest_runs
+      SET status = 'completed',
+          story_ids_json = ?,
+          story_count = ?,
+          completed_at = CURRENT_TIMESTAMP,
+          error = NULL
+      WHERE id = ?
+    `);
+    this.failDigestRunStmt = this.db.prepare(`
+      UPDATE digest_runs
+      SET status = 'failed',
+          completed_at = CURRENT_TIMESTAMP,
+          error = ?
+      WHERE id = ?
+    `);
+    this.getLatestCompletedRunByDateStmt = this.db.prepare(`
+      SELECT id, digest_date, status, story_ids_json, story_count, started_at, completed_at, error
+      FROM digest_runs
+      WHERE digest_date = ? AND status = 'completed' AND story_count > 0
+      ORDER BY id DESC
+      LIMIT 1
+    `);
+    this.getLatestCompletedRunStmt = this.db.prepare(`
+      SELECT id, digest_date, status, story_ids_json, story_count, started_at, completed_at, error
+      FROM digest_runs
+      WHERE status = 'completed' AND story_count > 0
+      ORDER BY digest_date DESC, id DESC
+      LIMIT 1
+    `);
   }
 
   private initSchema() {
@@ -199,6 +237,20 @@ export class SqliteDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_seen_urls_story_id ON seen_urls(story_id);
+
+      CREATE TABLE IF NOT EXISTS digest_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        digest_date TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'running',
+        story_ids_json TEXT,
+        story_count INTEGER NOT NULL DEFAULT 0,
+        started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        completed_at TIMESTAMP,
+        error TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_digest_runs_date_status
+        ON digest_runs(digest_date DESC, status, id DESC);
 
       CREATE VIRTUAL TABLE IF NOT EXISTS stories_fts USING fts5(
         id UNINDEXED,
@@ -333,6 +385,56 @@ export class SqliteDatabase {
     });
 
     transaction();
+  }
+
+  startDigestRun(digestDate: string): number {
+    const info = this.startDigestRunStmt.run(digestDate);
+    return Number(info.lastInsertRowid);
+  }
+
+  completeDigestRun(runId: number, storyIds: number[]) {
+    this.completeDigestRunStmt.run(
+      JSON.stringify(storyIds),
+      storyIds.length,
+      runId
+    );
+  }
+
+  failDigestRun(runId: number, errorMessage: string) {
+    this.failDigestRunStmt.run(errorMessage.slice(0, 1000), runId);
+  }
+
+  getLatestCompletedDigestRun(digestDate?: string): {
+    id: number;
+    digest_date: string;
+    status: string;
+    story_ids: number[];
+    story_count: number;
+    started_at: string;
+    completed_at: string | null;
+    error: string | null;
+  } | null {
+    const row = (
+      digestDate
+        ? this.getLatestCompletedRunByDateStmt.get(digestDate)
+        : this.getLatestCompletedRunStmt.get()
+    ) as any;
+    if (!row) return null;
+    let storyIds: number[] = [];
+    try {
+      const parsed = JSON.parse(row.story_ids_json || '[]');
+      if (Array.isArray(parsed)) storyIds = parsed.map(Number).filter(Boolean);
+    } catch {}
+    return {
+      id: row.id,
+      digest_date: row.digest_date,
+      status: row.status,
+      story_ids: storyIds,
+      story_count: row.story_count,
+      started_at: row.started_at,
+      completed_at: row.completed_at,
+      error: row.error,
+    };
   }
 
   close() {

@@ -221,6 +221,15 @@ export const fetch_stories = async (
   return digestItems;
 };
 
+export function getZurichDateString(now: Date = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Zurich',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(now);
+}
+
 export const distill_hackernews = async (
   distiller: Distiller,
   cliArgs?: any
@@ -228,10 +237,12 @@ export const distill_hackernews = async (
   const args = cliArgs || parseArgs();
   const dbPath = args.db_path || getDatabasePath();
   const db = new SqliteDatabase(dbPath);
+  const digestDate = args.digest_date || getZurichDateString();
+  const runId = db.startDigestRun(digestDate);
   try {
     // Fetch the new stories.
     const stories = await getStory(args.story_type);
-    return await fetch_stories(
+    const digestItems = await fetch_stories(
       distiller,
       db,
       args.do_digest,
@@ -241,6 +252,17 @@ export const distill_hackernews = async (
       args.max_output,
       args.html_output_path
     );
+    const storyIds = digestItems.map((item) => item.id).filter((id) => id > 0);
+    if (storyIds.length > 0) {
+      db.completeDigestRun(runId, storyIds);
+    } else {
+      db.failDigestRun(runId, 'No stories selected for digest run');
+    }
+    return digestItems;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    db.failDigestRun(runId, msg);
+    throw err;
   } finally {
     db.close();
   }

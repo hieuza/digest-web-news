@@ -3,10 +3,14 @@ Description=Daily Hacker News Distillation & Email Digest (One-shot)
 Documentation=file://%h/code/digest-web-news/README.md
 After=network-online.target
 Wants=network-online.target
+OnSuccess=substack-ai-digest.service ai-coffee-chat.service
 
 [Service]
 Type=oneshot
 WorkingDirectory=%h/code/digest-web-news
+Environment="SQLITE_DB_PATH=%h/data/hackernews.db"
+Environment="FROM_EMAIL=forsent@gmail.com"
+Environment="TO_EMAIL=webnews-101@googlegroups.com"
 ExecStart=%h/code/digest-web-news/run_hackernews.sh
 TimeoutStartSec=45min
 SuccessExitStatus=75

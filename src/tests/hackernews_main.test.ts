@@ -1,7 +1,10 @@
 import { test, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { SqliteDatabase } from '../db';
-import { getStory, fetch_stories } from '../hackernews_main';
+import { getStory, fetch_stories, distill_hackernews } from '../hackernews_main';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import { HackerNews } from '../hackernews';
 import { Digestor, GenerativeModelLike } from '../digest';
 import { WebPageContent } from '../page_content';
@@ -155,5 +158,45 @@ describe('hackernews_main.ts: fetch_stories pipeline orchestration', () => {
     }
 
     assert.equal(distilledCount, 2);
+  });
+
+  test('distill_hackernews records completed digest_runs entry with selected story IDs', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hn-run-test-'));
+    const tmpDb = path.join(tmpDir, 'test.db');
+    t.mock.method(HackerNews, 'fetchBestStories', async () => [
+      { id: 101, score: 300, title: 'Story A', url: 'https://ex.com/a' },
+      { id: 102, score: 250, title: 'Story B', url: 'https://ex.com/b' },
+    ]);
+    const mockDistiller: any = {
+      distilPage: async (url: string) => new WebPageContent(`H ${url}`, `Body ${url}`, {}),
+    };
+
+    const origLog = console.log;
+    console.log = () => {};
+    try {
+      await distill_hackernews(mockDistiller, {
+        db_path: tmpDb,
+        story_type: 'best',
+        do_digest: false,
+        min_score: 100,
+        max_candidates: 10,
+        max_output: 10,
+        digest_date: '2026-12-04',
+      });
+    } finally {
+      console.log = origLog;
+    }
+
+    const checkDb = new SqliteDatabase(tmpDb);
+    try {
+      const run = checkDb.getLatestCompletedDigestRun('2026-12-04');
+      assert.ok(run);
+      assert.equal(run.status, 'completed');
+      assert.equal(run.story_count, 2);
+      assert.deepEqual(run.story_ids, [101, 102]);
+    } finally {
+      checkDb.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

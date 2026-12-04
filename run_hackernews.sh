@@ -4,6 +4,7 @@ set -e -o pipefail
 DIR="$( cd "$( dirname "$(readlink -f "${BASH_SOURCE[0]}")" )" >/dev/null 2>&1 && pwd )"
 cd "$DIR"
 
+[ -f "$HOME/.env.api_keys" ] && source "$HOME/.env.api_keys"
 [ -f "$HOME/.bash_profile" ] && source "$HOME/.bash_profile"
 [ -f "$HOME/.bashrc" ] && source "$HOME/.bashrc"
 
@@ -41,7 +42,7 @@ tmp_log="/tmp/${timestamp}-hackernews.txt"
 tmp_file="/tmp/${timestamp}-email.txt"
 db_path="${SQLITE_DB_PATH:-$HOME/data/hackernews.db}"
 to_email="${1:-${TO_EMAIL:-webnews-101@googlegroups.com}}"
-from_email="${FROM_EMAIL:-Hacker News Digest <tdh.net@gmail.com>}"
+from_email="${FROM_EMAIL:-forsent@gmail.com}"
 email_date="$(date "+%a, %b %-d, %Y")"
 subject="Hacker News Digest — ${email_date}"
 
