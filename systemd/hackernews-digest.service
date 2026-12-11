@@ -3,7 +3,7 @@ Description=Daily Hacker News Distillation & Email Digest (One-shot)
 Documentation=file://%h/code/digest-web-news/README.md
 After=network-online.target
 Wants=network-online.target
-OnSuccess=substack-ai-digest.service ai-coffee-chat.service
+OnSuccess=substack-ai-digest.service
 
 [Service]
 Type=oneshot
