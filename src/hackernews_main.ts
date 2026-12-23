@@ -116,11 +116,25 @@ export const fetch_stories = async (
 
     try {
       const distilledPage = await distiller.distilPage(url);
-      if (do_digest) {
-        processedText = await Digestor.processPage(distilledPage);
-        distilledPage.processed = processedText;
+      const extractStatus = distilledPage.distilled?.status;
+      if (
+        extractStatus === 'blocked' ||
+        extractStatus === 'http_error' ||
+        extractStatus === 'non_html' ||
+        !distilledPage.content ||
+        !distilledPage.content.trim()
+      ) {
+        console.warn(
+          `Skipping story ${storyId} (${url}): extraction status=${extractStatus || 'empty'}`
+        );
+        db.markUrlFailed(url, storyId);
+      } else {
+        if (do_digest) {
+          processedText = await Digestor.processPage(distilledPage);
+          distilledPage.processed = processedText;
+        }
+        db.saveStory(story, distilledPage, processedText);
       }
-      db.saveStory(story, distilledPage, processedText);
     } catch (error) {
       console.error(`Error processing story ${storyId} (${url}):`, error);
       db.markUrlFailed(url, storyId);

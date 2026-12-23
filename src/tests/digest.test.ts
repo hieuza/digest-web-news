@@ -42,18 +42,28 @@ describe('digest.ts: Digestor', () => {
     assert.equal(result, null);
   });
 
-  test('processPage returns null when content exceeds token limit (>64000 chars)', async () => {
+  test('processPage truncates content cleanly when exceeding 60000 chars instead of returning null', async () => {
+    let receivedPrompt = '';
     const mockModel: GenerativeModelLike = {
-      generateContent: async () => ({
-        response: { text: () => '{"summary": "Never reached"}' },
-      }),
+      generateContent: async (prompt: string) => {
+        receivedPrompt = prompt;
+        return {
+          response: { text: () => '{"summary": "Truncated summary.", "tags": ["release"], "about_ai": false, "full_content": true}' },
+        };
+      },
     };
     Digestor.setModel(mockModel);
 
-    const hugeContent = 'a'.repeat(64004);
+    const paragraph = 'Sentence about darktable release notes and imaging improvements. '.repeat(20);
+    const hugeContent = Array.from({ length: 60 }, (_, i) => `Section ${i}: ${paragraph}`).join('\n\n');
+    assert.ok(hugeContent.length > 64000);
+
     const page = new WebPageContent('Huge Article', hugeContent, {});
     const result = await Digestor.processPage(page);
-    assert.equal(result, null);
+    assert.ok(result?.includes('Truncated summary.'));
+    assert.equal(page.distilled.truncated, true);
+    assert.ok(receivedPrompt.includes('[truncated]'));
+    assert.ok(receivedPrompt.length < 62000);
   });
 
   test('processPage executes model with expected prompt structure for valid content', async () => {
